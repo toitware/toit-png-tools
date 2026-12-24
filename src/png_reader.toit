@@ -7,8 +7,6 @@ import bitmap
 import bitmap show blit bytemap-zap
 import bytes show Buffer
 import crypto.crc show *
-import monitor show Latch
-import reader
 import zlib
 
 // The PNG file format is described in the specification:
@@ -544,7 +542,10 @@ abstract class PngDecompressor_ extends AbstractPng:
   image-data-position_/int := 0
   convert-to-rgba_/bool
   decompressor_/zlib.CopyingInflater
-  done/Latch := Latch
+  // The decompressed line that is currently being received, including the
+  // filter byte.
+  line-buffer_/ByteArray := #[]
+  line-buffer-position_/int := 0
 
   constructor bytes/ByteArray --filename/string?=null --convert-to-rgba/bool?:
     convert-to-rgba_ = convert-to-rgba
@@ -555,7 +556,16 @@ abstract class PngDecompressor_ extends AbstractPng:
     else:
       image-data = ByteArray (byte-width * height)
     previous-line_ = ByteArray byte-width
-    task:: write-image-data
+    line-buffer_ = ByteArray (byte-width + 1)
+    try:
+      read-chunks_
+    finally:
+      // Release the memory of the decompressor, also if the PNG is corrupt.
+      decompressor_.out.close
+      decompressor_.in.close
+      line-buffer_ = #[]
+
+  read-chunks_ -> none:
     while true:
       chunk := Chunk bytes pos : pos = it
       if chunk.name == "PLTE":
@@ -570,7 +580,9 @@ abstract class PngDecompressor_ extends AbstractPng:
         if pos != bytes.size:
           throw "Trailing data after IEND" + (filename ? ": $filename" : "")
         decompressor_.out.close
-        done.get
+        process-decompressed-data_
+        if image-data-position_ != image-data.size:
+          throw "Not enough image data"
         break
       else if chunk.name[0] & 0x20 == 0:
         throw "Unknown chunk $chunk.name" + (filename ? ": $filename" : "")
@@ -578,14 +590,27 @@ abstract class PngDecompressor_ extends AbstractPng:
   handle-image-data chunk/Chunk:
     bytes-written := 0
     while bytes-written != chunk.data.size:
-      bytes-written += decompressor_.out.write chunk.data[bytes-written..]
+      bytes-written += decompressor_.out.try-write chunk.data bytes-written
+      process-decompressed-data_
 
-  write-image-data:
-    reader := decompressor_.in
-    for y := 0; reader.try-ensure-buffered (byte-width + 1); y++:
-      data := reader.read-bytes (byte-width + 1)
-      filter := data[0]
-      line := data.copy 1
+  /**
+  Handles all the data that the decompressor can deliver at the moment.
+
+  Doesn't wait for more, so that the image can be decoded without a second task.
+  */
+  process-decompressed-data_ -> none:
+    while true:
+      data := decompressor_.in.read --no-wait
+          --max-size=(line-buffer_.size - line-buffer-position_)
+      if not data or data.size == 0: return
+      line-buffer_.replace line-buffer-position_ data
+      line-buffer-position_ += data.size
+      if line-buffer-position_ != line-buffer_.size: continue
+      line-buffer-position_ = 0
+      if image-data-position_ == image-data.size: throw "Too much image data"
+
+      filter := line-buffer_[0]
+      line := line-buffer_.copy 1
       if filter == PREDICTOR-SUB_:
         for i := lookbehind-offset; i < byte-width; i++:
           line[i] += line[i - lookbehind-offset]
@@ -709,9 +734,6 @@ abstract class PngDecompressor_ extends AbstractPng:
             image-data[image-data-position_++] = g >> 8
             image-data[image-data-position_++] = b >> 8
             image-data[image-data-position_++] = a >> 8
-    if image-data-position_ != image-data.size:
-      throw "Not enough image data"
-    done.set null
 
   static paeth_ a/int b/int c/int -> int:
     p := a + b - c
