@@ -174,7 +174,8 @@ class PngRandomAccess extends PngScanner_:
           to-line
           i + 2 == offsets.size ? height : offsets[i + 2]
       if top >= bottom: continue
-      index := uncompressed-line-offsets_[i + 1] - top * source-line-stride
+      // The position where line 0 would be if the lines were contiguous.
+      index := offsets[i + 1] - offsets[i] * source-line-stride
       source-slice-block :=: | y-from y-to |
         bytes[index + 1 + y-from * source-line-stride .. index + y-to * source-line-stride]
       get-indexed-image-data-helper_ top bottom accept-8-bit source-line-stride need-gray-palette block source-slice-block
