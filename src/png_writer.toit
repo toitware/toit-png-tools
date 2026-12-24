@@ -4,15 +4,12 @@
 
 import io show BIG-ENDIAN Buffer ByteOrder
 import crypto.crc show *
-import monitor show Latch
 import .png-reader
-import reader
 import zlib
 
 class PngWriter:
   stream_/any
-  compressor_ := ?
-  done_/Latch
+  compressor_/zlib.Coder_
   compressed-data_/Buffer? := null
 
   constructor .stream_ width/int height/int
@@ -32,7 +29,6 @@ class PngWriter:
         run-length-encoding ?
             zlib.RunLengthZlibEncoder :
             zlib.UncompressedZlibEncoder --no-split-writes
-    done_ = Latch
 
     write_ HEADER
     ihdr := #[
@@ -45,7 +41,6 @@ class PngWriter:
     BIG-ENDIAN.put-uint32 ihdr 0 width
     BIG-ENDIAN.put-uint32 ihdr 4 height
     write-chunk "IHDR" ihdr
-    task:: write-function
 
   /**
   Write PNG image data in its uncompressed form. It will
@@ -55,28 +50,39 @@ class PngWriter:
     that is to prepend each scanline with a 0 byte (no predictor).
   */
   write-uncompressed data/ByteArray -> none:
-    compressor_.write data
+    written := 0
+    while written != data.size:
+      written += compressor_.out.try-write data written
+      write-compressed-data_
 
   close -> none:
-    compressor_.close
-    done_.get
+    compressor_.out.close
+    write-compressed-data_
+    // Release the memory of the compressor.
+    compressor_.in.close
+    if compressed-data_:
+      write-chunk "IDAT" compressed-data_.bytes
+    write-chunk "IEND" #[]
 
   static byte-swap_ ba/ByteArray -> ByteArray:
     result := ba.copy
     ByteOrder.swap-32 result
     return result
 
-  write-function:
-    while data := compressor_.reader.read:
+  /**
+  Writes all the data that the compressor can deliver at the moment.
+
+  Doesn't wait for more, so that no second task is needed, and errors of the
+    output stream are thrown to the caller.
+  */
+  write-compressed-data_ -> none:
+    while true:
+      data := compressor_.in.read --no-wait
+      if not data or data.size == 0: return
       if compressed-data_:
         compressed-data_.write data
       else:
         write-chunk "IDAT" data
-    if compressed-data_:
-      bytes := compressed-data_.bytes
-      write-chunk "IDAT" bytes
-    write-chunk "IEND" #[]
-    done_.set null
 
   write-chunk name/string data -> none:
     length := ByteArray 4
